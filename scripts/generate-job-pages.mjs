@@ -126,6 +126,12 @@ export function buildJobPageHtml(job, employerName, now) {
     employmentType: ["OTHER"],
     hiringOrganization: { "@type": "Organization", name: employerName },
     directApply: false,
+    // baseSalary はあえて入れていない。schema.org の単位は HOUR / DAY / WEEK /
+    // MONTH / YEAR しかなく、ヒトテマの報酬は「その仕事1件に対する総額」なので
+    // どれにも当てはまらない。たとえば1万5千円の単発を DAY として出すと
+    // 「日給1万5千円の仕事」に見えてしまい、応募者に誤解を与える。
+    // 報酬額はページ本文と job-feed.xml には出しているので、求職者には見える。
+    // 単位を決められる形(時給制など)を導入するまでは、ここは空のままにすること。
     ...jobLocationFields,
   };
   // 備考: 報酬(reward)はこのサイトでは「単発の仕事1件あたりの固定報酬」であり、
