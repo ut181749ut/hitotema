@@ -907,6 +907,27 @@
   .doc-page ul { margin: 0 0 10px 1.3em; }
   .doc-page li { margin-bottom: 5px; }
   .doc-page .contact-missing { color: var(--danger, #c0392b); font-weight: 600; }
+
+  /* ---------- 説明文の長さの案内 ---------- */
+  .desc-meter {
+    margin-top: 6px;
+    font-size: 11.5px;
+    line-height: 1.5;
+  }
+  .desc-meter.is-short { color: var(--danger); }
+  .desc-meter.is-ok { color: var(--teal); }
+
+  /* 投稿者本人にだけ出す、検索に載っていない旨の案内 */
+  .seo-warn {
+    margin-top: 14px;
+    padding: 12px 14px;
+    border-radius: var(--radius);
+    background: var(--danger-bg);
+    border: 1px solid var(--danger);
+    font-size: 12.5px;
+    line-height: 1.7;
+  }
+  .seo-warn strong { display: block; margin-bottom: 4px; }
 </style>
 </head>
 <body>
@@ -968,6 +989,8 @@
   const STRINGS_EN = {
   // --- 安全対策(通報・ブロック・規約) ---
   "通報する": "Report",
+  "この求人は検索結果に表示されていません。": "This listing is not appearing in search results.",
+  "説明文が短い求人は、Googleなどの検索エンジン向けのページが作られないためです。一度削除して、仕事の内容・持ち物・所要時間などを書き足して投稿し直すと、見つけてもらいやすくなります。": "Listings with a short description get no page for search engines such as Google. Delete it and post again with more detail \u2014 what the work involves, what to bring, how long it takes \u2014 and people will be able to find it.",
   "利用規約": "Terms of Use",
   "プライバシーポリシー": "Privacy Policy",
   "安全にご利用いただくために": "Staying safe",
@@ -1421,6 +1444,12 @@
     input.addEventListener("input", render);
     input.addEventListener("blur", () => { dropdown.hidden = true; });
   }
+
+  // 説明文がこの文字数に満たない求人は、検索エンジン向けの静的ページを
+  // 作らない(薄いページを量産するとサイト全体の評価が落ちるため)。
+  // scripts/generate-job-pages.mjs の MIN_DESCRIPTION_LENGTH と必ず同じ値にすること。
+  // 片方だけ変えると「投稿はできるのに検索に出ない」求人が生まれる。
+  const MIN_DESCRIPTION_FOR_SEO = 20;
 
   // 報酬は日本円のみ。このサイトは掲載だけを行い、支払いには一切関与しない
   // (受け渡しの方法・タイミングは当事者同士がチャットで決める)。
@@ -2887,6 +2916,7 @@
         <div class="field">
           <label for="f-desc">${tr("求人詳細")}</label>
           <textarea id="f-desc" placeholder="${tr("業務内容、必要スキル、稼働形態など")}"></textarea>
+          <div class="desc-meter" id="desc-meter"></div>
         </div>
         <div class="field">
           <label for="f-loc">${tr("場所")}</label>
@@ -2945,10 +2975,44 @@
       imagePreviewWrap.hidden = true;
     });
 
+    // 説明文の長さを、書いている最中からその場で知らせる。
+    // 投稿してから「検索に出ません」と言われるより、書く前に分かるほうがいい。
+    const descEl = document.getElementById("f-desc");
+    const meterEl = document.getElementById("desc-meter");
+    function renderDescMeter() {
+      const n = descEl.value.trim().length;
+      const ok = n >= MIN_DESCRIPTION_FOR_SEO;
+      meterEl.classList.toggle("is-ok", ok);
+      meterEl.classList.toggle("is-short", !ok);
+      if (ok) {
+        meterEl.textContent = LANG === "en"
+          ? `${n} characters — long enough to appear in search results`
+          : `${n}文字 — 検索結果に載る長さです`;
+      } else {
+        meterEl.textContent = LANG === "en"
+          ? `${n} / ${MIN_DESCRIPTION_FOR_SEO} characters — ${MIN_DESCRIPTION_FOR_SEO} or more are needed to appear in Google`
+          : `${n} / ${MIN_DESCRIPTION_FOR_SEO}文字 — Googleの検索結果に載せるには${MIN_DESCRIPTION_FOR_SEO}文字以上必要です`;
+      }
+    }
+    descEl.addEventListener("input", renderDescMeter);
+    renderDescMeter();
+
     document.getElementById("post-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const title = document.getElementById("f-title").value.trim();
       if (!title) { toast(tr("求人タイトルを入力してください。"), "error"); return; }
+      // 短すぎる説明文は検索に載らず、応募も来ない。投稿前に止める。
+      const descLen = descEl.value.trim().length;
+      if (descLen < MIN_DESCRIPTION_FOR_SEO) {
+        toast(
+          LANG === "en"
+            ? `Please write at least ${MIN_DESCRIPTION_FOR_SEO} characters. Shorter listings are not shown in Google, so almost nobody finds them.`
+            : `求人詳細は${MIN_DESCRIPTION_FOR_SEO}文字以上ご記入ください。短い求人はGoogleの検索結果に載らないため、ほとんど見てもらえません。`,
+          "error"
+        );
+        descEl.focus();
+        return;
+      }
       const submitBtn = e.target.querySelector('button[type="submit"]');
       if (submitBtn) submitBtn.disabled = true;
       try {
@@ -3069,6 +3133,12 @@
           <span class="meta-item"><span class="meta-label">${tr("投稿日")}</span>${fmtDate(job.createdAt)}</span>
         </div>
         <p style="white-space:pre-wrap; line-height:1.75; font-size:14.5px;">${escapeHtml(job.description) || tr("(詳細説明なし)")}</p>
+        ${iAmEmployer && (job.description || "").trim().length < MIN_DESCRIPTION_FOR_SEO ? `
+          <div class="seo-warn">
+            <strong>${tr("この求人は検索結果に表示されていません。")}</strong>
+            ${tr("説明文が短い求人は、Googleなどの検索エンジン向けのページが作られないためです。一度削除して、仕事の内容・持ち物・所要時間などを書き足して投稿し直すと、見つけてもらいやすくなります。")}
+          </div>
+        ` : ""}
         <div style="margin-top:12px; font-size:12.5px; color:var(--text-dim);">
           ${tr("投稿者")}: ${escapeHtml(employer.name)} <span class="addr-chip">${shortAddr(employer.address)}</span>${ratingBadgeHtml(employer.id)}
         </div>
