@@ -1,0 +1,165 @@
+name: Build iOS app (TestFlight)
+
+# 手動で実行する。
+#   check      … シミュレータで起動確認だけする(Apple の鍵は不要)
+#   testflight … 署名して TestFlight に送る(Secrets が4つ必要)
+#
+# 必要な Secrets(testflight のときだけ):
+#   APPLE_TEAM_ID  … Apple Developer の Membership にある Team ID
+#   ASC_KEY_ID     … App Store Connect API キーの「キーID」
+#   ASC_ISSUER_ID  … 同じ画面の「Issuer ID」
+#   ASC_KEY_P8     … ダウンロードした .p8 ファイルの中身をそのまま
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check=起動確認だけ / testflight=TestFlightに送る"
+        type: choice
+        options: [check, testflight]
+        default: check
+      versionName:
+        description: "表示用のバージョン(例 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: read
+
+env:
+  VERSION_NAME: ${{ inputs.versionName }}
+
+jobs:
+  check:
+    if: inputs.mode == 'check'
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: iOS プロジェクトを生成
+        run: |
+          command -v pod || brew install cocoapods
+          mkdir build-app && cp -r app/. build-app/ && cp -r android-res scripts firestore.rules build-app/
+          cd build-app
+          npm install --no-audit --no-fund
+          npx cap add ios
+          node scripts/ios-setup.mjs "$GITHUB_RUN_NUMBER" "$VERSION_NAME"
+          node scripts/ios-test-build.mjs
+
+      - name: シミュレータ用にビルド
+        working-directory: build-app/ios/App
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild -workspace App.xcworkspace -scheme App -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath "$RUNNER_TEMP/dd" CODE_SIGNING_ALLOWED=NO build | tail -40
+
+      - name: 起動して、ログインとデータ保存まで進むか確認
+        working-directory: build-app
+        run: |
+          npx --yes firebase-tools@14 emulators:start --only auth,firestore --project jobchain-3eee9 > "$RUNNER_TEMP/emu.log" 2>&1 &
+          for i in $(seq 60); do curl -s http://127.0.0.1:8080 >/dev/null && curl -s http://127.0.0.1:9099 >/dev/null && break; sleep 3; done
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin)['devices']; print([x['udid'] for k,v in d.items() if 'iOS' in k for x in v if x['name'].startswith('iPhone')][-1])")
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" "$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator/App.app"
+          xcrun simctl launch "$UDID" jp.hitotema.app
+          OK=""
+          for i in $(seq 30); do
+            sleep 5
+            BODY=$(curl -s -H "Authorization: Bearer owner" "http://127.0.0.1:8080/v1/projects/jobchain-3eee9/databases/(default)/documents/accounts" || true)
+            if echo "$BODY" | grep -q auth_uid; then OK=1; break; fi
+          done
+          sleep 5
+          xcrun simctl io "$UDID" screenshot "$RUNNER_TEMP/screen.png"
+          sips -Z 900 "$RUNNER_TEMP/screen.png" -s format jpeg --out "$RUNNER_TEMP/screen.jpg" >/dev/null
+          if [ -z "$OK" ]; then
+            tail -30 "$RUNNER_TEMP/emu.log"
+            echo "::error::アプリは起動したが、アカウントが作られなかった"
+            exit 1
+          fi
+          echo "起動確認OK: 匿名ログインと Firestore への保存まで到達"
+
+      - name: 画面の写真を残す
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-screen
+          path: ${{ runner.temp }}/screen.jpg
+          if-no-files-found: ignore
+          retention-days: 14
+
+  testflight:
+    if: inputs.mode == 'testflight'
+    runs-on: macos-26
+    timeout-minutes: 45
+    env:
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+    steps:
+      - name: 鍵が登録されているか確認
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          for n in APPLE_TEAM_ID ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_P8; do
+            if [ -z "${!n}" ]; then echo "::error::Secrets に $n がありません"; MISSING=1; fi
+          done
+          [ -z "$MISSING" ]
+
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: iOS プロジェクトを生成
+        run: |
+          command -v pod || brew install cocoapods
+          mkdir build-app && cp -r app/. build-app/ && cp -r android-res scripts build-app/
+          cd build-app
+          npm install --no-audit --no-fund
+          npx cap add ios
+          node scripts/ios-setup.mjs "$GITHUB_RUN_NUMBER" "$VERSION_NAME"
+
+      # 署名は次の「送信」でまとめて行う(証明書は Apple 側で管理される)
+      - name: アーカイブ
+        working-directory: build-app/ios/App
+        run: |
+          set -o pipefail
+          xcodebuild -workspace App.xcworkspace -scheme App -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO archive | tail -40
+
+      - name: 署名して TestFlight に送信
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -o pipefail
+          umask 077
+          printf '%s\n' "$ASC_KEY_P8" > "$RUNNER_TEMP/asc.p8"
+          cat > "$RUNNER_TEMP/export.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/App.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$RUNNER_TEMP/export.plist" \
+            -allowProvisioningUpdates -authenticationKeyPath "$RUNNER_TEMP/asc.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: 鍵を消す
+        if: always()
+        run: rm -f "$RUNNER_TEMP/asc.p8"
