@@ -1134,6 +1134,9 @@
   "求人の投稿に失敗しました。": "Failed to post the job.",
   "求人を投稿": "Post a job",
   "求人を投稿しました。": "Job posted.",
+  "募集の日時を過ぎたため、この求人の掲載は終了しました。": "This listing has ended because its date and time have passed.",
+  "指定した日時を過ぎると、求人は自動的に掲載終了になります。": "The listing ends automatically once this date and time have passed.",
+  "日時は今より後を指定してください。": "Please choose a date and time in the future.",
   "求人を投稿する": "Post a job",
   "求人を検索": "Search jobs",
   "求人タイトル": "Job title",
@@ -1383,6 +1386,20 @@
     const d = new Date(v);
     if (isNaN(d.getTime())) return v;
     return d.toLocaleString(LANG === "en" ? "en-US" : "ja-JP", { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  }
+  // 求人の「日時」を過ぎたかどうか。過ぎた求人は自動で掲載を終了する。
+  // 日時は日本国内の仕事の現地時刻として入力されるので、見ている人の
+  // タイムゾーンに関係なく日本時間として判定する。
+  // scripts/generate-job-pages.mjs の workDateToTime と必ず同じ判定にすること。
+  // 日時を指定していない求人には期限がない。
+  function workDateToTime(v) {
+    const m = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}))?/.exec(v || "");
+    if (!m) return NaN;
+    return new Date(`${m[1]}T${m[2] || "23:59"}:00+09:00`).getTime();
+  }
+  function isExpiredJob(job) {
+    const t = workDateToTime(job.workDate);
+    return !isNaN(t) && t <= Date.now();
   }
   // 独自カレンダーで使う日付("YYYY-MM-DD")を表示用に整形する。
   function fmtDateDisplay(v) {
@@ -1690,7 +1707,12 @@
       reward: Number(row.reward) || 0,
       workDate: row.work_date || "",
       image: row.image_url || "",
-      isOpen: !!row.is_open,
+      // 日時を過ぎた求人は、投稿者が締め切っていなくても募集終了として扱う
+      // (応募・採用のボタンも出なくなる)。画面を開いたまま日時をまたいでも
+      // 効くよう、読み込み時に固定せず参照のたびに判定する。
+      _open: !!row.is_open,
+      get isOpen() { return this._open && !isExpiredJob(this); },
+      set isOpen(v) { this._open = v; },
       hiredId: row.hired_id,
       createdAt: row.created_at,
       applicants: [],
@@ -1928,7 +1950,7 @@
   // 自分の求人・自分のアカウントはブロック対象にしない(自分を消さないため)。
   function isMine(accountId) { const a = getAccount(accountId); return !!(a && a.mine); }
   // 一覧や検索に出してよい求人か。
-  function isVisibleJob(job) { return !isBlocked(job.employerId); }
+  function isVisibleJob(job) { return !isBlocked(job.employerId) && !isExpiredJob(job); }
 
   async function blockAccount(accountId) {
     if (isMine(accountId)) throw new Error(tr("自分のアカウントはブロックできません。"));
@@ -2925,6 +2947,7 @@
         <div class="field">
           <label for="f-workdate">${tr("日時(任意・単発の仕事などで指定)")}</label>
           <input id="f-workdate" type="datetime-local" />
+          <div style="margin-top:6px; font-size:11.5px; line-height:1.5; color:var(--text-dim);">${tr("指定した日時を過ぎると、求人は自動的に掲載終了になります。")}</div>
         </div>
         <div class="field">
           <label for="f-image">${tr("画像(任意)")}</label>
@@ -3011,6 +3034,13 @@
           "error"
         );
         descEl.focus();
+        return;
+      }
+      // 過ぎた日時のまま投稿すると、掲載された瞬間に消えてしまう。
+      const workDateValue = document.getElementById("f-workdate").value;
+      if (workDateValue && workDateToTime(workDateValue) <= Date.now()) {
+        toast(tr("日時は今より後を指定してください。"), "error");
+        document.getElementById("f-workdate").focus();
         return;
       }
       const submitBtn = e.target.querySelector('button[type="submit"]');
@@ -3115,6 +3145,16 @@
           viewJob(jobId);
         } catch (err) { toast(err.message, "error"); }
       });
+      return;
+    }
+
+    // 日時を過ぎた求人は掲載終了。やり取りの続きがある当事者
+    // (投稿者と、応募した人)にだけ引き続き見せる。
+    if (isExpiredJob(job) && !iAmEmployer && !job.applicants.some((a) => a.accountId === acct.id)) {
+      root.innerHTML = `
+        <a class="back-link" href="#list">${tr("← 求人一覧に戻る")}</a>
+        <div class="empty">${tr("募集の日時を過ぎたため、この求人の掲載は終了しました。")}</div>
+      `;
       return;
     }
 
@@ -3299,7 +3339,7 @@
         // マイページの応募一覧からはすでに除外しているが、求人ページへ
         // 直接アクセスされた場合のために、正確な状態を表示しておく。
         actionsEl.innerHTML = `
-          <div class="card"><span class="pill">${tr("募集終了")}</span> ${tr("投稿者がこの求人の募集を締め切りました。今回は不採用となります。")}</div>
+          <div class="card"><span class="pill">${tr("募集終了")}</span> ${isExpiredJob(job) && job._open ? tr("募集の日時を過ぎたため、この求人の掲載は終了しました。") : tr("投稿者がこの求人の募集を締め切りました。今回は不採用となります。")}</div>
         `;
       } else if (applied) {
         actionsEl.innerHTML = `
@@ -3335,7 +3375,9 @@
   function viewDashboard() {
     const root = document.getElementById("view-root");
     const acct = me();
-    const posted = JOBS.filter((j) => j.employerId === acct.id);
+    // 日時を過ぎて誰も採用しなかった求人は、投稿者の一覧からも消す。
+    // 採用済みのものは、連絡と評価の続きがあるので残す。
+    const posted = JOBS.filter((j) => j.employerId === acct.id && !(isExpiredJob(j) && !j.hiredId));
     // 投稿者が誰も採用せずに「応募を締め切る」で
     // 締め切った(=キャンセルした)求人は、応募者側のこの一覧からは消す。
     // (誰かが採用されて締め切られた場合は、不採用の記録として引き続き表示する。)
