@@ -36,6 +36,20 @@ const MIN_DESCRIPTION_LENGTH = 20;
 //    残り続ける事態を防げる(Googleのガイドライン上もこれが推奨されている)。
 const VALID_THROUGH_DAYS = 7;
 
+// 求人の「日時」(例 "2026-10-04T09:00")を過ぎたかどうか。過ぎた求人は掲載終了。
+// 日本国内の仕事の現地時刻として入力されるので、日本時間として判定する。
+// index.html / app/www/index.html の workDateToTime と必ず同じ判定にすること。
+// 日時を指定していない求人には期限がない。
+function workDateToTime(v) {
+  const m = /^(\d{4}-\d{2}-\d{2})(?:T(\d{2}:\d{2}))?/.exec(v || "");
+  if (!m) return NaN;
+  return new Date(`${m[1]}T${m[2] || "23:59"}:00+09:00`).getTime();
+}
+function isExpiredJob(job, now) {
+  const t = workDateToTime(job.work_date);
+  return !isNaN(t) && t <= now.getTime();
+}
+
 export function escapeHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -101,7 +115,11 @@ export function buildJobPageHtml(job, employerName, now) {
   const pageTitle = `${job.title}｜${locationLabel}の求人(報酬${rewardText}) - ${SITE_NAME}`;
   const metaDescription = `${job.title}。場所: ${locationLabel}。報酬: ${rewardText}。${SITE_NAME}に掲載中の求人です。登録不要・匿名で応募できます。`;
 
-  const validThrough = new Date(now.getTime() + VALID_THROUGH_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  // 日時が指定されている求人は、その日時で掲載が終わる。それより長い
+  // 有効期限を検索エンジンに伝えないようにする。
+  const defaultEnd = now.getTime() + VALID_THROUGH_DAYS * 24 * 60 * 60 * 1000;
+  const workTime = workDateToTime(job.work_date);
+  const validThrough = new Date(isNaN(workTime) ? defaultEnd : Math.min(defaultEnd, workTime)).toISOString();
 
   const jobLocationFields = isRemote
     ? {
@@ -194,6 +212,7 @@ async function main() {
   jobsSnap.forEach((doc) => {
     const job = { id: doc.id, ...doc.data() };
     if (!job.is_open) return; // 締め切り済みの求人は検索向けページを作らない(=掲載終了として扱う)
+    if (isExpiredJob(job, now)) return; // 日時を過ぎた求人も掲載終了(サイト側の表示と同じ扱い)
     if (!job.description || job.description.trim().length < MIN_DESCRIPTION_LENGTH) return; // 内容が薄い求人は対象外
     openJobs.push(job);
   });
